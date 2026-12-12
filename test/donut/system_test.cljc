@@ -756,3 +756,97 @@
                 (catch Throwable e
                   (class (ex-cause e)))))
            "Original exception is preserved."))))
+
+(deftest resolved-ref-lazy-seq-test
+  (testing "does not realize lazy-seqs inside resolved instances and preserves identity"
+    (let [lazy-map {:items (lazy-seq (throw (ex-info "lazy-seq realized" {})))}
+          lazy-val (lazy-seq (throw (ex-info "bare lazy-seq realized" {})))
+          started  (ds/start
+                    {::ds/defs
+                     {:g1 {:producer      {::ds/start (fn [_] lazy-map)}
+                           :bare-producer {::ds/start (fn [_] lazy-val)}
+                           :local-user    {::ds/config {:map  (ds/local-ref [:producer])
+                                                        :bare (ds/local-ref [:bare-producer])}
+                                           ::ds/start  #(::ds/config %)}}
+                      :g2 {:ref-user      {::ds/config {:map  (ds/ref [:g1 :producer])
+                                                        :bare (ds/ref [:g1 :bare-producer])}
+                                           ::ds/start  #(::ds/config %)}}}})]
+      (is (identical? lazy-map (get-in started [::ds/instances :g1 :local-user :map])))
+      (is (identical? lazy-map (get-in started [::ds/instances :g2 :ref-user :map])))
+      (is (identical? lazy-val (get-in started [::ds/instances :g1 :local-user :bare])))
+      (is (identical? lazy-val (get-in started [::ds/instances :g2 :ref-user :bare])))
+      (is (not (realized? (:items lazy-map))))
+      (is (not (realized? lazy-val))))))
+
+(deftest resolved-ref-literal-ref-data-test
+  (testing "does not treat literal ref vectors inside resolved instances as refs"
+    (let [data    {:full-missing  [::ds/ref [:nonexistent :x]]
+                   :local-missing [::ds/local-ref [:nonexistent]]
+                   :full-existing [::ds/ref [:g1 :other]]}
+          started (ds/start
+                   {::ds/defs
+                    {:g1 {:other      :other-val
+                          :producer   {::ds/start (fn [_] data)}
+                          :local-user {::ds/config {:data (ds/local-ref [:producer])}
+                                       ::ds/start  #(get-in % [::ds/config :data])}}
+                     :g2 {:ref-user   {::ds/config {:data (ds/ref [:g1 :producer])}
+                                       ::ds/start  #(get-in % [::ds/config :data])}}}})]
+      (is (= data (get-in started [::ds/instances :g1 :local-user])))
+      (is (identical? data (get-in started [::ds/instances :g1 :local-user])))
+      (is (= data (get-in started [::ds/instances :g2 :ref-user])))
+      (is (identical? data (get-in started [::ds/instances :g2 :ref-user]))))))
+
+(deftest resolved-ref-sibling-and-chained-refs-test
+  (testing "resolves sibling refs after replaced map and vector instances across collections"
+    (let [started (ds/start
+                   {::ds/defs
+                    {:g {:m        {::ds/start (fn [_] {:k :v})}
+                         :v        {::ds/start (fn [_] [:x :y])}
+                         :a        :val-a
+                         :b        :val-b
+                         :consumer {::ds/config {:flat-map   {:first  (ds/local-ref [:m])
+                                                              :second (ds/local-ref [:a])
+                                                              :third  (ds/local-ref [:v])
+                                                              :fourth (ds/local-ref [:b])}
+                                                 :nested-map {:nested {:inner (ds/local-ref [:m])}
+                                                              :after  (ds/local-ref [:a])}
+                                                 :vec        [(ds/local-ref [:m])
+                                                              (ds/local-ref [:a])
+                                                              (ds/local-ref [:v])
+                                                              (ds/local-ref [:b])]
+                                                 :seq        (seq [(ds/local-ref [:m])
+                                                                   (ds/local-ref [:a])
+                                                                   (ds/local-ref [:v])
+                                                                   (ds/local-ref [:b])])
+                                                 :key-ref    {(ds/local-ref [:m]) (ds/local-ref [:a])}}
+                                    ::ds/start  #(::ds/config %)}}}})
+          result  (get-in started [::ds/instances :g :consumer])]
+      (is (= {:first {:k :v} :second :val-a :third [:x :y] :fourth :val-b}
+             (:flat-map result)))
+      (is (= {:nested {:inner {:k :v}} :after :val-a}
+             (:nested-map result)))
+      (is (= [{:k :v} :val-a [:x :y] :val-b]
+             (:vec result)))
+      (is (= [{:k :v} :val-a [:x :y] :val-b]
+             (vec (:seq result))))
+      (is (= {{:k :v} :val-a}
+             (:key-ref result)))))
+
+  (testing "resolves chained refs through constant components and group refs"
+    (let [started (ds/start
+                   {::ds/defs
+                    {:g1 {:base {:v 1}
+                          :c1   {:from-base (ds/local-ref [:base])}
+                          :c2   {:from-c1 (ds/local-ref [:c1])}}
+                     :g2 {:tail     :tail-val
+                          :consumer {::ds/config {:group   (ds/ref [:g1])
+                                                  :chained (ds/ref [:g1 :c2])
+                                                  :tail    (ds/local-ref [:tail])}
+                                     ::ds/start  #(::ds/config %)}}}})
+          result  (get-in started [::ds/instances :g2 :consumer])]
+      (is (= {:group   {:base {:v 1}
+                        :c1   {:from-base {:v 1}}
+                        :c2   {:from-c1 {:from-base {:v 1}}}}
+              :chained {:from-c1 {:from-base {:v 1}}}
+              :tail    :tail-val}
+             result)))))
