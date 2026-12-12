@@ -332,27 +332,16 @@
 ;;
 ;; We use zippers to visit every node and perform the replacement.
 
-(defn- skip-system-next
+(defn- skip-next
   [loc]
   (if (= :end (loc 1))
     loc
     (or
      (zip/right loc)
      (loop [p loc]
-       (if (zip/up p)
-         (or (zip/right (zip/up p)) (recur (zip/up p)))
+       (if-let [up (zip/up p)]
+         (or (zip/right up) (recur up))
          [(zip/node p) :end])))))
-
-(defn- zip-walk [f z]
-  (cond
-    (zip/end? z)
-    (zip/root z)
-
-    (system? (zip/node z))
-    (recur f (skip-system-next z))
-
-    :else
-    (recur f (zip/next (f z)))))
 
 (defn- map-vec-zipper [m]
   (zip/zipper
@@ -368,25 +357,27 @@
 
 (defn- resolve-component-refs
   [system component-def component-id]
-  (let [zipper (map-vec-zipper component-def)]
-    (zip-walk (fn [loc]
-                (let [node (zip/node loc)
-                      rt   (ref-type node)]
-                  (cond
-                    (= ::ref rt)
-                    (zip/replace
-                     loc
-                     (resolve-ref system component-id node))
+  (loop [loc (map-vec-zipper component-def)]
+    (if (zip/end? loc)
+      (zip/root loc)
+      (let [node (zip/node loc)]
+        (if (system? node)
+          (recur (skip-next loc))
+          (let [rt (ref-type node)]
+            (cond
+              (= ::ref rt)
+              (recur (skip-next
+                      (zip/replace loc (resolve-ref system component-id node))))
 
-                    (= ::local-ref rt)
-                    (zip/replace
-                     loc
-                     (resolve-ref system component-id (ref (into [(first component-id)]
-                                                                 (ref-key node)))))
+              (= ::local-ref rt)
+              (recur (skip-next
+                      (zip/replace loc (resolve-ref system
+                                                    component-id
+                                                    (ref (into [(first component-id)]
+                                                               (ref-key node)))))))
 
-                    :else
-                    loc)))
-              zipper)))
+              :else
+              (recur (zip/next loc)))))))))
 
 (defn- default-resolve-refs
   [system component-id]
